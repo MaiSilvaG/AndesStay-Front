@@ -251,9 +251,24 @@ export default function KafkaAdmin() {
             {lastUpdate && ` · última actualización ${lastUpdate.toLocaleTimeString('es-CL')}`}
           </small>
         </div>
-        <Button variant="outline-secondary" onClick={() => cargarRef.current()}>
-          Actualizar
-        </Button>
+
+        {/*boton de la ui de kafka */}
+        <div className="d-flex flex-wrap gap-2">
+          <Button variant="outline-secondary" onClick={() => cargarRef.current()}>
+            Actualizar
+          </Button>
+          {cluster?.managementUrl && (
+            <Button
+              className="btn btn-primary"
+              href={cluster.managementUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Abre la interfaz web de Kafka"
+            >
+              Abrir Kafka UI ↗
+            </Button>
+          )}
+        </div>
       </div>
 
       {loadError && <Alert variant="warning">No se pudo cargar toda la información: {loadError}</Alert>}
