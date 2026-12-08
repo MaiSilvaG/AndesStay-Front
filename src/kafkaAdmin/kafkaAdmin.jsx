@@ -13,9 +13,10 @@ import Tabs from 'react-bootstrap/Tabs';
 import { API, useApi } from '../useApi';
 
 const API_URL = `${API}/kafka`;
-const POLL_MS = 10000;
+const POLL_MS = 5000;
 
 const TOPICO_INICIAL = { name: '', partitions: 3, replicationFactor: 3, cleanupPolicy: 'delete', retentionMs: '' };
+const CARGA_INICIAL = { topic: 'reservations.events', records: 50000, recordSize: 100 };
 const RESET_INICIAL = { topic: '', to: 'EARLIEST', datetime: '' };
 
 // Ayuda corta para cada configuración editable (misma lista blanca que el back)
@@ -63,6 +64,42 @@ function Candado({ protegido }) {
   return <span title="Tópico del sistema: no se puede eliminar ni reparticionar" className="me-1">🔒</span>;
 }
 
+// Barras horizontales (mismo layout que "reservas por estado" del dashboard)
+function Barras({ items, color, vacio }) {
+  const max = Math.max(1, ...items.map((i) => i.valor));
+  if (items.length === 0) return <p className="small text-muted m-0">{vacio}</p>;
+  return (
+    <ul className="list-unstyled m-0 d-flex flex-column gap-2">
+      {items.map((i) => (
+        <li key={i.key} className="as-barra-estado" title={i.detalle}>
+          <span className="small fw-semibold text-truncate">{i.label}</span>
+          <span className="as-meter-track" style={{ height: 18, borderRadius: 6 }} aria-hidden="true">
+            <span className="as-meter-fill" style={{ borderRadius: 6, width: `${(i.valor / max) * 100}%`, background: color }} />
+          </span>
+          <span className="text-end fw-semibold">{i.valor.toLocaleString('es-CL')}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+// Lag sumado por consumidor; las particiones sin dueño (grupo detenido) van a "Sin asignar"
+const lagPorConsumidor = (grupo) => {
+  const duenio = {};
+  grupo.members.forEach((m, i) => m.assignments.forEach((a) => { duenio[a] = i; }));
+  const filas = grupo.members.map((m, i) => ({ key: `m${i}`, label: m.clientId, valor: 0, particiones: m.assignments.length }));
+  const sinAsignar = { key: 'sin', label: 'Sin asignar', valor: 0, particiones: 0 };
+  grupo.offsets.forEach((o) => {
+    const fila = filas[duenio[`${o.topic}-${o.partition}`]] ?? sinAsignar;
+    fila.valor += o.lag;
+    if (fila === sinAsignar) sinAsignar.particiones += 1;
+  });
+  return [...filas, ...(sinAsignar.particiones > 0 ? [sinAsignar] : [])].map((f) => ({
+    ...f,
+    detalle: `${f.particiones} partición(es) · lag ${f.valor}`,
+  }));
+};
+
 const colorEstado = (s) => (s === 'STABLE' ? 'success' : s === 'EMPTY' ? 'secondary' : 'warning');
 
 // Página de administración de Kafka (solo Admin): tópicos, configuración y
@@ -87,18 +124,32 @@ export default function KafkaAdmin() {
   const [particiones, setParticiones] = useState('');
   const [detalleGrupo, setDetalleGrupo] = useState(null);
   const [reset, setReset] = useState(RESET_INICIAL);
+  const [carga, setCarga] = useState(CARGA_INICIAL);
+  const [estadoCarga, setEstadoCarga] = useState(null);
 
   const cargarRef = useRef(() => {});
+  const abiertoRef = useRef({ topic: null, group: null });
+  useEffect(() => {
+    abiertoRef.current = { topic: detalleTopico?.name ?? null, group: detalleGrupo?.groupId ?? null };
+  }, [detalleTopico?.name, detalleGrupo?.groupId]);
 
   useEffect(() => {
     let activo = true;
     const cargar = async () => {
-      const [cl, ts, gs] = await Promise.allSettled([
+      const { topic, group } = abiertoRef.current;
+      const [cl, ts, gs, td, gd, lt] = await Promise.allSettled([
         fetchWithToken(`${API_URL}/cluster`),
         fetchWithToken(`${API_URL}/topics`),
         fetchWithToken(`${API_URL}/groups`),
+        topic && fetchWithToken(`${API_URL}/topics/${encodeURIComponent(topic)}`),
+        group && fetchWithToken(`${API_URL}/groups/${encodeURIComponent(group)}`),
+        fetchWithToken(`${API_URL}/load-test`),
       ]);
+      if (lt.status === 'fulfilled') setEstadoCarga(lt.value);
       if (!activo) return;
+      // Solo si sigue abierto el mismo; si falla (ej. lo eliminaron) se deja como estaba
+      if (td.value) setDetalleTopico((d) => (d?.name === td.value.name ? td.value : d));
+      if (gd.value) setDetalleGrupo((d) => (d?.groupId === gd.value.groupId ? gd.value : d));
       if (cl.status === 'fulfilled') setCluster(cl.value);
       if (ts.status === 'fulfilled') setTopics(Array.isArray(ts.value) ? ts.value : []);
       if (gs.status === 'fulfilled') setGroups(Array.isArray(gs.value) ? gs.value : []);
@@ -212,6 +263,20 @@ export default function KafkaAdmin() {
     );
   };
 
+  const generarCarga = (e) => {
+    e.preventDefault();
+    const { topic, records, recordSize } = carga;
+    ejecutar(
+      () =>
+        enviarJson(url('topics', topic, 'load-test'), 'POST', {
+          records: Number(records),
+          recordSize: Number(recordSize),
+        }),
+      `Prueba de carga iniciada: ${Number(records).toLocaleString('es-CL')} mensajes en '${topic}'.`,
+      setEstadoCarga
+    );
+  };
+
   const resetearOffsets = (e) => {
     e.preventDefault();
     const { groupId } = detalleGrupo;
@@ -308,6 +373,128 @@ export default function KafkaAdmin() {
           />
         </Col>
       </Row>
+
+      {cluster?.brokers?.length > 0 && (
+        <Card className="shadow-sm border-0 mb-4">
+          <Card.Body>
+            <Card.Title className="h6">Distribución de carga entre brokers</Card.Title>
+            <Row className="g-4">
+              <Col md={4}>
+                <p className="small text-muted mb-2">
+                  Mensajes escritos en las particiones que lidera cada broker: es la carga de escritura real.
+                </p>
+                <Barras
+                  color="var(--as-clay)"
+                  items={cluster.brokers.map((b) => ({
+                    key: b.id, label: `Broker ${b.id}`, valor: b.messages, detalle: `${b.host}:${b.port}`,
+                  }))}
+                />
+              </Col>
+              <Col md={4}>
+                <p className="small text-muted mb-2">
+                  Particiones líder: el líder atiende todas las lecturas y escrituras de su partición.
+                </p>
+                <Barras
+                  color="var(--as-ink)"
+                  items={cluster.brokers.map((b) => ({
+                    key: b.id, label: `Broker ${b.id}`, valor: b.leaders, detalle: `${b.host}:${b.port}`,
+                  }))}
+                />
+              </Col>
+              <Col md={4}>
+                <p className="small text-muted mb-2">
+                  Réplicas guardadas: copias (líder + seguidoras) que almacena cada broker.
+                </p>
+                <Barras
+                  color="var(--as-forest)"
+                  items={cluster.brokers.map((b) => ({
+                    key: b.id, label: `Broker ${b.id}`, valor: b.replicas, detalle: `${b.host}:${b.port}`,
+                  }))}
+                />
+              </Col>
+            </Row>
+            <Form.Text muted>
+              Barras parejas = carga balanceada. Los mensajes cuentan todo lo escrito desde que existe cada tópico.
+              Si un broker cae, sus particiones líder (y sus mensajes) pasan a otro y su barra baja a 0.
+            </Form.Text>
+          </Card.Body>
+        </Card>
+      )}
+
+      <Card className="shadow-sm border-0 mb-4">
+        <Card.Body>
+          <Card.Title className="h6">Prueba de carga</Card.Title>
+          <p className="small text-muted">
+            Igual que <code>kafka-producer-perf-test</code>: publica mensajes de prueba sin clave, que Kafka reparte
+            entre las particiones. Mira cómo crecen las barras de mensajes y el lag de los consumer groups.
+          </p>
+          <Form onSubmit={generarCarga}>
+            <Row className="g-2 align-items-end">
+              <Col md={4}>
+                <Form.Label className="small mb-1">Tópico</Form.Label>
+                <Form.Select value={carga.topic} onChange={(e) => setCarga({ ...carga, topic: e.target.value })}>
+                  {visibles.map((t) => (
+                    <option key={t.name} value={t.name}>{t.name}</option>
+                  ))}
+                </Form.Select>
+              </Col>
+              <Col xs={6} md={3}>
+                <Form.Label className="small mb-1">Mensajes (máx. 100.000)</Form.Label>
+                <Form.Control
+                  type="number" min={1} max={100000}
+                  value={carga.records}
+                  onChange={(e) => setCarga({ ...carga, records: e.target.value })}
+                />
+              </Col>
+              <Col xs={6} md={2}>
+                <Form.Label className="small mb-1">Tamaño (bytes)</Form.Label>
+                <Form.Control
+                  type="number" min={1} max={10240}
+                  value={carga.recordSize}
+                  onChange={(e) => setCarga({ ...carga, recordSize: e.target.value })}
+                />
+              </Col>
+              <Col xs="auto" className="ms-auto">
+                <Button type="submit" disabled={enviando || estadoCarga?.running || !carga.topic}>
+                  {estadoCarga?.running ? 'Enviando...' : 'Generar carga'}
+                </Button>
+              </Col>
+            </Row>
+            {visibles.find((t) => t.name === carga.topic)?.protectedTopic && (
+              <Form.Text className="d-block mt-2" style={{ color: 'var(--as-clay-ink)' }}>
+                Es un tópico del sistema: sus consumidores no pueden leer estos mensajes de prueba y los mandan a su DLT
+                (sirve para mostrar el manejo de errores, pero deja registros ahí).
+              </Form.Text>
+            )}
+          </Form>
+
+          {estadoCarga?.topic && (() => {
+            const { running, topic, total, sent, failed, startedAt, finishedAt, error } = estadoCarga;
+            const segundos = Math.max(0.001, ((finishedAt ? new Date(finishedAt) : new Date()) - new Date(startedAt)) / 1000);
+            return (
+              <div className="mt-3 d-flex flex-column gap-2">
+                <div className="small d-flex flex-wrap justify-content-between gap-2">
+                  <span>
+                    <strong>{running ? 'En curso' : 'Última prueba'}</strong> en <code>{topic}</code>:{' '}
+                    {sent.toLocaleString('es-CL')} / {total.toLocaleString('es-CL')} enviados
+                    {failed > 0 && `, ${failed.toLocaleString('es-CL')} fallidos`}
+                  </span>
+                  <span className="text-muted">
+                    {Math.round(sent / segundos).toLocaleString('es-CL')} msg/s · {segundos.toFixed(1)} s
+                  </span>
+                </div>
+                <span className="as-meter-track" style={{ height: 10 }} aria-hidden="true">
+                  <span
+                    className="as-meter-fill"
+                    style={{ width: `${(sent / Math.max(1, total)) * 100}%`, background: error ? '#ef4444' : 'var(--as-forest)' }}
+                  />
+                </span>
+                {error && <Alert variant="danger" className="small py-2 m-0">Se detuvo por un error: {error}</Alert>}
+              </div>
+            );
+          })()}
+        </Card.Body>
+      </Card>
 
       <Tabs activeKey={tab} onSelect={(k) => setTab(k)} className="mb-3">
         {/* ---------------- Tópicos ---------------- */}
@@ -466,6 +653,17 @@ export default function KafkaAdmin() {
 
                   <Col lg={6}>
                     <h2 className="h6">Particiones ({detalleTopico.partitions.length})</h2>
+                    <p className="small text-muted mb-2">Mensajes escritos en cada partición:</p>
+                    <div className="mb-3">
+                      <Barras
+                        color="var(--as-clay)"
+                        items={detalleTopico.partitions.map((p) => ({
+                          key: p.partition,
+                          label: `Partición ${p.partition} → broker ${p.leader ?? '—'}`,
+                          valor: p.messages ?? 0,
+                        }))}
+                      />
+                    </div>
                     <Table size="sm" responsive className="align-middle">
                       <thead className="table-light">
                         <tr>
@@ -473,6 +671,7 @@ export default function KafkaAdmin() {
                           <th>Líder</th>
                           <th>Réplicas</th>
                           <th>ISR</th>
+                          <th className="text-end">Mensajes</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -484,6 +683,7 @@ export default function KafkaAdmin() {
                               <td>{p.leader ?? <Badge bg="danger">sin líder</Badge>}</td>
                               <td>{p.replicas.join(', ')}</td>
                               <td title={subReplicada ? 'Hay réplicas fuera de sincronía' : undefined}>{p.isr.join(', ')}</td>
+                              <td className="text-end">{p.messages?.toLocaleString('es-CL') ?? '—'}</td>
                             </tr>
                           );
                         })}
@@ -573,6 +773,14 @@ export default function KafkaAdmin() {
                     ))}
                   </ul>
                 )}
+
+                <h2 className="h6">Lag por consumidor</h2>
+                <p className="small text-muted mb-2">
+                  Cada consumidor del grupo recibe un conjunto de particiones; el lag es lo que le falta por procesar.
+                </p>
+                <div className="mb-3">
+                  <Barras color="var(--as-clay)" items={lagPorConsumidor(detalleGrupo)} vacio="El grupo no tiene particiones asignadas." />
+                </div>
 
                 <h2 className="h6">Offsets y lag por partición</h2>
                 <Table size="sm" responsive className="align-middle">
